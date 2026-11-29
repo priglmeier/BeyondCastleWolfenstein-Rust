@@ -151,6 +151,9 @@ impl<H: Host> Game<H> {
                 &LOGO_IMAGE[LOGO_FINAL_SCREEN as usize..LOGO_FINAL_SCREEN as usize + 0x4000],
             );
             self.host.present(&self.st);
+            // Not in the original: the bomb's sound with the end picture
+            // (the screen stays on the picture).
+            self.blast_sound();
             self.r.cx = 100;
             loop {
                 let k = self.get_intro_key();
@@ -186,6 +189,14 @@ impl<H: Host> Game<H> {
             if k as u8 == 0x0D {
                 break;
             }
+        }
+        if self.b(RESUME_GAME) == 0x3C {
+            // Not in the original: after a win, save the new skill level
+            // with no game in progress, so the options screen shows the new
+            // level and no D (the original's menu reloaded the old level).
+            self.setb(RESUME_GAME, 0);
+            self.save_variables();
+            self.save_game_file();
         }
         jump(Jump::StartGame);
     }

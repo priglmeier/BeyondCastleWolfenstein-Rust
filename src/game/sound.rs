@@ -225,6 +225,16 @@ impl<H: Host> Game<H> {
         self.r.bx = 0;
     }
 
+    /// The bomb's sound without the screen effect (blast's ten crashes),
+    /// played with the end picture after a win. Not in the original.
+    pub(super) fn blast_sound(&mut self) {
+        for bx in (1..=10u16).rev() {
+            self.r.bx = bx;
+            self.crash_sound();
+        }
+        self.r.bx = 0;
+    }
+
     /// changePitch: randomise the death scream.
     fn change_pitch(&mut self) {
         let ax = self.r.ax;
