@@ -2,7 +2,7 @@
 
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
-use super::{bios_key, cga_to_rgb, Mixer, Shared, Special, SAMPLE_RATE};
+use super::{bios_key, cga_to_rgb, Mixer, Picture, Shared, Special, SAMPLE_RATE};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -163,6 +163,7 @@ extern "system" {
         rop: u32,
     ) -> i32;
     fn SetStretchBltMode(dc: HDC, mode: i32) -> i32;
+    fn SetBrushOrgEx(dc: HDC, x: i32, y: i32, old: *mut c_void) -> i32;
     fn PatBlt(dc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> i32;
     fn GetStockObject(i: i32) -> HANDLE;
 }
@@ -204,12 +205,15 @@ const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const BLACKNESS: u32 = 0x0000_0042;
 const COLORONCOLOR: i32 = 3;
+const HALFTONE: i32 = 4;
 const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
 const WAVE_FORMAT_PCM: u16 = 1;
 const WHDR_DONE: u32 = 1;
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 static mut PIXELS: [u32; 320 * 200] = [0; 320 * 200];
+/// Not in the original: the full-color picture shown instead of PIXELS.
+static mut PICTURE: Option<Picture> = None;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -225,6 +229,14 @@ unsafe fn paint(h: HWND, dc: HDC) {
         vw = hh * 4 / 3;
     }
     let (ox, oy) = ((w - vw) / 2, (hh - vh) / 2);
+    let picture = *std::ptr::addr_of!(PICTURE);
+    let (sw, sh, bits) = match picture {
+        Some(p) => {
+            let img = p.image();
+            (img.w as i32, img.h as i32, img.pixels.as_ptr() as *const c_void)
+        }
+        None => (320, 200, std::ptr::addr_of!(PIXELS) as *const c_void),
+    };
     PatBlt(dc, 0, 0, w, oy, BLACKNESS);
     PatBlt(dc, 0, oy + vh, w, hh - oy - vh, BLACKNESS);
     PatBlt(dc, 0, oy, ox, vh, BLACKNESS);
@@ -232,8 +244,8 @@ unsafe fn paint(h: HWND, dc: HDC) {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: 320,
-            biHeight: -200,
+            biWidth: sw,
+            biHeight: -sh,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: 0,
@@ -245,7 +257,13 @@ unsafe fn paint(h: HWND, dc: HDC) {
         },
         bmiColors: [0],
     };
-    SetStretchBltMode(dc, COLORONCOLOR);
+    if picture.is_some() {
+        // smooth scaling for the full-color pictures
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+    } else {
+        SetStretchBltMode(dc, COLORONCOLOR);
+    }
     StretchDIBits(
         dc,
         ox,
@@ -254,9 +272,9 @@ unsafe fn paint(h: HWND, dc: HDC) {
         vh,
         0,
         0,
-        320,
-        200,
-        std::ptr::addr_of!(PIXELS) as *const c_void,
+        sw,
+        sh,
+        bits,
         &bmi,
         DIB_RGB_COLORS,
         SRCCOPY,
@@ -442,6 +460,8 @@ pub fn run(sh: Arc<Shared>, title: &str) -> Result<(), String> {
                 if fr.serial != last_serial {
                     last_serial = fr.serial;
                     cga_to_rgb(&fr, &mut *std::ptr::addr_of_mut!(PIXELS));
+                    *std::ptr::addr_of_mut!(PICTURE) =
+                        if fr.text_mode { None } else { fr.picture };
                     true
                 } else {
                     false

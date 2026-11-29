@@ -1,6 +1,6 @@
 //! Linux window through Xlib (works on X11 and on Wayland via XWayland).
 
-use super::{bios_key, cga_to_rgb, scale_into, Shared, Special};
+use super::{bios_key, cga_to_rgb, scale_into, scale_picture_into, Picture, Shared, Special};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -207,6 +207,7 @@ pub fn run(sh: Arc<Shared>, title: &str) -> Result<(), String> {
         );
         let mut last_serial = u64::MAX;
         let mut dirty = true;
+        let mut picture: Option<Picture> = None;
         let mut ev: XEvent = std::mem::zeroed();
 
         loop {
@@ -284,11 +285,15 @@ pub fn run(sh: Arc<Shared>, title: &str) -> Result<(), String> {
                 if fr.serial != last_serial {
                     last_serial = fr.serial;
                     cga_to_rgb(&fr, &mut src);
+                    picture = if fr.text_mode { None } else { fr.picture };
                     dirty = true;
                 }
             }
             if dirty {
-                scale_into(&src, &mut dst, w, h);
+                match picture {
+                    Some(p) => scale_picture_into(p.image(), &mut dst, w, h),
+                    None => scale_into(&src, &mut dst, w, h),
+                }
                 XPutImage(d, win, gc, img, 0, 0, 0, 0, w as c_uint, h as c_uint);
                 XFlush(d);
                 dirty = false;

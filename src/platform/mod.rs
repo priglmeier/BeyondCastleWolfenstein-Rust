@@ -29,6 +29,9 @@ pub struct Frame {
     pub text_mode: bool,
     pub message: String,
     pub serial: u64,
+    /// Not in the original: a full-color picture shown in place of the
+    /// CGA title screen or the final escape screen (see `Picture`).
+    pub picture: Option<Picture>,
 }
 
 struct SbVoice {
@@ -63,6 +66,7 @@ impl Shared {
                 text_mode: false,
                 message: String::new(),
                 serial: 0,
+                picture: None,
             }),
             keys: Mutex::new(VecDeque::new()),
             key_cv: Condvar::new(),
@@ -351,6 +355,10 @@ impl Host for RealHost {
             fr.vram.copy_from_slice(&st.vram);
             fr.color_select = st.bios.color_select;
             fr.serial += 1;
+            let pic = Picture::for_vram(&st.vram);
+            if pic != fr.picture {
+                fr.picture = pic;
+            }
         }
         let tm = st.bios.mode != 4 && st.bios.mode != 5;
         if tm != fr.text_mode && fr.message.is_empty() {
@@ -419,6 +427,150 @@ pub fn cga_to_rgb(fr: &Frame, out: &mut [u32]) {
                     cx += 1;
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// full-color pictures (not in the original)
+
+/// The full-color title and victory pictures. The game still draws its CGA
+/// screens exactly as the original does (so the state checks are not
+/// affected); the window shows the picture instead whenever video memory
+/// holds the CGA title screen or the final escape screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Picture {
+    Title,
+    Victory,
+}
+
+pub struct Image {
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Vec<u32>,
+}
+
+static TITLE_QOI: &[u8] = include_bytes!("../../assets/pictures/title.qoi");
+static VICTORY_QOI: &[u8] = include_bytes!("../../assets/pictures/victory.qoi");
+
+impl Picture {
+    /// Which picture (if any) stands in for this video memory.
+    pub fn for_vram(vram: &[u8]) -> Option<Picture> {
+        use crate::game::sym::LOGO_FINAL_SCREEN;
+        use crate::game::LOGO_IMAGE;
+        let fin = LOGO_FINAL_SCREEN as usize;
+        if vram[..0x4000] == LOGO_IMAGE[..0x4000] {
+            Some(Picture::Title)
+        } else if vram[..0x4000] == LOGO_IMAGE[fin..fin + 0x4000] {
+            Some(Picture::Victory)
+        } else {
+            None
+        }
+    }
+
+    /// The decoded picture (decoded once, on first use).
+    pub fn image(self) -> &'static Image {
+        static T: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+        static V: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+        match self {
+            Picture::Title => T.get_or_init(|| decode_qoi(TITLE_QOI)),
+            Picture::Victory => V.get_or_init(|| decode_qoi(VICTORY_QOI)),
+        }
+    }
+}
+
+/// Decode a QOI image (<https://qoiformat.org>) to 0x00RRGGBB pixels.
+/// `tools/scripts/png_to_qoi.py` converts the PNGs in `assets/pictures`.
+pub fn decode_qoi(data: &[u8]) -> Image {
+    let be = |i: usize| u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+    assert!(&data[0..4] == b"qoif", "not a QOI image");
+    let (w, h) = (be(4) as usize, be(8) as usize);
+    let n = w * h;
+    let mut pixels = Vec::with_capacity(n);
+    let mut index = [[0u8; 4]; 64];
+    let mut px = [0u8, 0, 0, 255];
+    let mut i = 14;
+    let end = data.len() - 8;
+    while pixels.len() < n {
+        let mut run = 1;
+        if i < end {
+            let b = data[i];
+            i += 1;
+            if b == 0xFE {
+                px[..3].copy_from_slice(&data[i..i + 3]);
+                i += 3;
+            } else if b == 0xFF {
+                px.copy_from_slice(&data[i..i + 4]);
+                i += 4;
+            } else {
+                match b >> 6 {
+                    0 => px = index[b as usize],
+                    1 => {
+                        px[0] = px[0].wrapping_add((b >> 4 & 3).wrapping_sub(2));
+                        px[1] = px[1].wrapping_add((b >> 2 & 3).wrapping_sub(2));
+                        px[2] = px[2].wrapping_add((b & 3).wrapping_sub(2));
+                    }
+                    2 => {
+                        let dg = (b & 0x3F).wrapping_sub(32);
+                        let b2 = data[i];
+                        i += 1;
+                        px[0] = px[0].wrapping_add(dg.wrapping_add(b2 >> 4).wrapping_sub(8));
+                        px[1] = px[1].wrapping_add(dg);
+                        px[2] = px[2].wrapping_add(dg.wrapping_add(b2 & 0xF).wrapping_sub(8));
+                    }
+                    _ => run = (b & 0x3F) as usize + 1,
+                }
+            }
+            let hsh = (px[0] as usize * 3 + px[1] as usize * 5 + px[2] as usize * 7
+                + px[3] as usize * 11)
+                % 64;
+            index[hsh] = px;
+        }
+        let v = (px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32;
+        for _ in 0..run.min(n - pixels.len()) {
+            pixels.push(v);
+        }
+    }
+    Image { w, h, pixels }
+}
+
+/// Scale a full-color picture into a w x h buffer, 4:3 and centered,
+/// averaging the source pixels under each window pixel so it stays smooth.
+pub fn scale_picture_into(img: &Image, dst: &mut [u32], w: usize, h: usize) {
+    for v in dst.iter_mut() {
+        *v = 0;
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (mut vw, mut vh) = (w, w * 3 / 4);
+    if vh > h {
+        vh = h;
+        vw = h * 4 / 3;
+    }
+    let ox = (w - vw) / 2;
+    let oy = (h - vh) / 2;
+    let span = |d: usize, dn: usize, sn: usize| {
+        let a = d * sn / dn;
+        let b = ((d + 1) * sn / dn).max(a + 1).min(sn);
+        (a, b)
+    };
+    let xs: Vec<(usize, usize)> = (0..vw).map(|x| span(x, vw, img.w)).collect();
+    for y in 0..vh {
+        let (y0, y1) = span(y, vh, img.h);
+        let drow = &mut dst[(oy + y) * w + ox..(oy + y) * w + ox + vw];
+        for (x, d) in drow.iter_mut().enumerate() {
+            let (x0, x1) = xs[x];
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                for &p in &img.pixels[sy * img.w + x0..sy * img.w + x1] {
+                    r += p >> 16 & 0xFF;
+                    g += p >> 8 & 0xFF;
+                    b += p & 0xFF;
+                }
+            }
+            let c = ((y1 - y0) * (x1 - x0)) as u32;
+            *d = (r / c) << 16 | (g / c) << 8 | b / c;
         }
     }
 }
@@ -558,4 +710,43 @@ fn write_wav(path: &str, pcm: &[i16]) {
         out.extend_from_slice(&s.to_le_bytes());
     }
     let _ = std::fs::write(path, out);
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    fn crc32(words: &[u32]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for w in words {
+            for b in w.to_le_bytes() {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+        }
+        !c
+    }
+
+    /// The built-in pictures decode to exactly the PNGs in assets/pictures.
+    #[test]
+    fn pictures_match_the_pngs() {
+        for (p, crc) in [(Picture::Title, 0xbbc4dc01u32), (Picture::Victory, 0x60858a6d)] {
+            let img = p.image();
+            assert_eq!((img.w, img.h), (1448, 1086));
+            assert_eq!(crc32(&img.pixels), crc, "{:?}", p);
+        }
+    }
+
+    /// The pictures replace exactly the two CGA screens they stand in for.
+    #[test]
+    fn pictures_follow_video_memory() {
+        use crate::game::sym::LOGO_FINAL_SCREEN;
+        use crate::game::LOGO_IMAGE;
+        let f = LOGO_FINAL_SCREEN as usize;
+        assert_eq!(Picture::for_vram(&LOGO_IMAGE[..0x4000]), Some(Picture::Title));
+        assert_eq!(Picture::for_vram(&LOGO_IMAGE[f..f + 0x4000]), Some(Picture::Victory));
+        assert_eq!(Picture::for_vram(&vec![0u8; VRAM_SIZE]), None);
+    }
 }

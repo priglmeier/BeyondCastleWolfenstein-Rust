@@ -31,6 +31,16 @@ This port follows the source's request: keep it open and free.
   loaded at run time, so it still starts without sound). On Windows it uses
   Win32/GDI and waveOut. `cargo build` works offline.
 
+## Enhancements and Fixes
+
+The original game had a few issues that needed to be fixed:
+
+* The ending sequence did not sound the explosion when displaying the final
+  escape image.
+* The player's skill level was not increased under victory conditions.
+* After winning the game, the game saves the updated skill level and returns
+  to the options screen.
+
 ## How it was checked
 
 The original source was assembled with JWasm. A small 8086 interpreter
@@ -149,5 +159,6 @@ src/game/      translated game logic
 src/pc/bios.rs CGA mode 4, BIOS teletype, ROM stand-in
 src/platform/  window, keyboard, audio (x11.rs, alsa.rs, win32.rs)
 assets/        segment images extracted from the assembled original
+  pictures/      full-color title and victory pictures (PNG and QOI)
 tools/         reference harness and test scripts
 ```
